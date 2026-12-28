@@ -1,0 +1,107 @@
+'use strict';
+const { spawn } = require('child_process');
+const PORT = 3457, BASE = `http://127.0.0.1:${PORT}`;
+let cookie = '', pass = 0, fail = 0;
+function check(name, cond, extra = '') {
+  if (cond) { pass++; console.log('PASS', name); }
+  else { fail++; console.log('FAIL', name, extra); }
+}
+async function req(path, body, method) {
+  const r = await fetch(BASE + path, { method: method || (body ? 'POST' : 'GET'),
+    headers: { 'Content-Type': 'application/json', Cookie: cookie },
+    body: body ? JSON.stringify(body) : undefined });
+  const set = r.headers.get('set-cookie'); if (set) cookie = set.split(';')[0];
+  const data = await r.json().catch(() => ({}));
+  return { status: r.status, data };
+}
+async function main() {
+  const env = { ...process.env, PORT: String(PORT) }; delete env.DATABASE_URL;
+  const srv = spawn('node', ['server.js'], { cwd: __dirname + '/..', env, stdio: ['ignore', 'pipe', 'pipe'] });
+  let log = ''; srv.stdout.on('data', d => log += d); srv.stderr.on('data', d => log += d);
+  try {
+    for (let i = 0; i < 50; i++) { try { const h = await req('/api/health'); if (h.data.ok) break; } catch {} await new Promise(r => setTimeout(r, 200)); }
+    const health = await req('/api/health');
+    check('health ok + memory db', health.data.ok === true && health.data.db === 'memory', JSON.stringify(health.data));
+    const unauth = await req('/api/state');
+    check('unauthenticated state blocked', unauth.status === 401);
+    const su = await req('/api/signup', { email: 'tamim@test.local', password: 'secret123' });
+    check('signup', su.status === 200 && !!cookie, JSON.stringify(su));
+    const st = await req('/api/settings', { name: 'Tamim', currency: 'BDT', monthlyIncome: 50000, savingsTarget: 6500, spendingBudget: 0, onboarded: true });
+    check('onboarding settings', st.data.settings.savingsTarget === 6500 && st.data.settings.currency === 'BDT');
+    const acc1 = await req('/api/accounts', { name: 'bKash', type: 'bkash', currency: 'BDT', openingBalance: 10000 });
+    const acc2 = await req('/api/accounts', { name: 'Cash', type: 'cash', currency: 'BDT', openingBalance: 1000 });
+    check('accounts created', !!acc1.data.record.id && !!acc2.data.record.id);
+    const example = 'আজ ১৫০০ টাকা ইনকাম হয়েছে, ২০০ টাকা খাবারে খরচ করেছি, আর এই মাসে ১৫ হাজার টাকা সেভ করতে চাই।';
+    const parsed = await req('/api/parse', { text: example, nonce: 'test1' });
+    const acts = parsed.data.actions || [];
+    check('example parses to exactly 3 actions', acts.length === 3, JSON.stringify(acts));
+    check('action1 income 1500', acts[0]?.intent === 'create_income' && acts[0]?.amount === 1500, JSON.stringify(acts[0]));
+    check('action2 food expense 200', acts[1]?.intent === 'create_expense' && acts[1]?.amount === 200 && acts[1]?.category === 'Food', JSON.stringify(acts[1]));
+    check('action3 savings target 15000', acts[2]?.intent === 'create_monthly_goal' && acts[2]?.amount === 15000, JSON.stringify(acts[2]));
+    let state = (await req('/api/state')).data;
+    check('nothing written before confirmation', state.transactions.length === 0 && state.settings.savingsTarget === 6500);
+    const exec = await req('/api/execute', { idempotencyKey: parsed.data.idempotencyKey, sourceText: example, actions: acts });
+    check('confirm batch', exec.data.ok === true && exec.data.alreadyApplied === false, JSON.stringify(exec.data));
+    state = (await req('/api/state')).data;
+    check('dashboard income 1500 expense 200 net 1300',
+      state.dashboard.todayIncome === 1500 && state.dashboard.todayExpense === 200 && state.dashboard.todayNet === 1300,
+      JSON.stringify(state.dashboard));
+    check('savings target now 15000', state.settings.savingsTarget === 15000);
+    const again = await req('/api/execute', { idempotencyKey: parsed.data.idempotencyKey, sourceText: example, actions: acts });
+    state = (await req('/api/state')).data;
+    check('idempotent repeat, no duplicates', again.data.alreadyApplied === true && state.transactions.length === 2);
+    // rickshaw mapping
+    const rp = await req('/api/parse', { text: 'rickshaw bhara 50 taka', nonce: 'test2' });
+    check('rickshaw parses Transportation>Rickshaw 50',
+      rp.data.actions[0]?.category === 'Transportation' && rp.data.actions[0]?.subcategory === 'Rickshaw' && rp.data.actions[0]?.amount === 50,
+      JSON.stringify(rp.data.actions));
+    const rexec = await req('/api/execute', { idempotencyKey: rp.data.idempotencyKey, sourceText: 'rickshaw bhara 50 taka', actions: rp.data.actions });
+    state = (await req('/api/state')).data;
+    check('vocab learned after confirmation', state.vocab.some(v => v.category === 'Transportation' && v.subcategory === 'Rickshaw'), JSON.stringify(state.vocab));
+    // assistant follow-ups
+    const a1 = await req('/api/assistant', { question: 'How much did I spend this month?' });
+    check('assistant month spend 250', /250/.test(a1.data.answer), a1.data.answer);
+    const a2 = await req('/api/assistant', { question: 'What about food?' });
+    check('assistant follow-up food 200', /Food/.test(a2.data.answer) && /200/.test(a2.data.answer), a2.data.answer);
+    const a3 = await req('/api/assistant', { question: 'Compare it with last month' });
+    check('assistant compare food vs last month', /Food/.test(a3.data.answer) && /last month/.test(a3.data.answer), a3.data.answer);
+    // transfer excluded
+    const before = (await req('/api/state')).data.dashboard;
+    await req('/api/transactions', { type: 'transfer', amount: 500, category: 'Transfer', accountId: acc1.data.record.id, toAccountId: acc2.data.record.id, date: before.today, currency: 'BDT' });
+    state = (await req('/api/state')).data;
+    check('transfer excluded from income/expense',
+      state.dashboard.monthIncome === before.monthIncome && state.dashboard.monthExpense === before.monthExpense);
+    check('transfer moved balances', state.dashboard.accountBalances[acc1.data.record.id] === 9500 && state.dashboard.accountBalances[acc2.data.record.id] === 1500,
+      JSON.stringify(state.dashboard.accountBalances));
+    // delete via voice intent + undo batch
+    const dp = await req('/api/parse', { text: 'rickshaw 50 taka delete koro', nonce: 'test3' });
+    check('delete intent finds exact record', dp.data.actions[0]?.intent === 'delete_transaction' && !!dp.data.actions[0]?.targetTxId, JSON.stringify(dp.data.actions));
+    const dexec = await req('/api/execute', { idempotencyKey: dp.data.idempotencyKey, sourceText: 'delete rickshaw', actions: dp.data.actions });
+    state = (await req('/api/state')).data;
+    check('delete executed', !state.transactions.some(t => t.subcategory === 'Rickshaw'));
+    const undo = await req('/api/undo', { batchId: dexec.data.batchId });
+    state = (await req('/api/state')).data;
+    check('undo restores deleted record', undo.data.ok === true && state.transactions.some(t => t.subcategory === 'Rickshaw'));
+    // goals/investments/trades smoke
+    const goal = await req('/api/goals', { name: 'Emergency Fund', target: 100000, targetDate: '', monthlyContribution: 6500 });
+    await req('/api/contributions', { goalId: goal.data.record.id, amount: 6500, date: state.dashboard.today });
+    await req('/api/investments', { name: 'DPS', type: 'DPS', invested: 10000, currentValue: 10500 });
+    await req('/api/trades', { instrument: 'XAUUSD', date: state.dashboard.today, entry: 2600, exit: 2612, lot: 0.01, pnl: 12 });
+    state = (await req('/api/state')).data;
+    check('goal contribution + savings progress', state.dashboard.totalSavings === 6500);
+    check('investment P/L', state.dashboard.unrealizedPnl === 500);
+    check('trading P/L + win rate', state.dashboard.trading.pnl === 12 && state.dashboard.trading.winRate === 100);
+    const csvRes = await fetch(BASE + '/api/export.csv', { headers: { Cookie: cookie } });
+    const csv = await csvRes.text();
+    check('CSV export', csv.includes('date,type,category') && csv.includes('Food'));
+    const home = await (await fetch(BASE + '/')).text();
+    check('frontend served with Talk to MONTRA code', home.includes('MONTRA') && home.includes('/app.js'));
+    const appJs = await (await fetch(BASE + '/app.js')).text();
+    check('webkitSpeechRecognition in frontend', appJs.includes('webkitSpeechRecognition') && appJs.includes('interimResults'));
+  } finally {
+    srv.kill();
+    console.log(`\n${pass} passed, ${fail} failed`);
+    if (fail) { console.log('--- server log ---\n' + log); process.exit(1); }
+  }
+}
+main().catch(e => { console.error(e); process.exit(1); });

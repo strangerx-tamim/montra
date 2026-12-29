@@ -283,12 +283,15 @@ function extractAmount(clause) {
   const s = toEnDigits(clause);
   const m = s.match(/(\d[\d,]*(?:\.\d+)?)\s*(হাজার|hajar|thousand|লাখ|lakh|lac|কোটি|crore|k\b)?/i);
   if (!m) {
-    const wordNums = { 'এক':1,'দুই':2,'তিন':3,'চার':4,'পাঁচ':5,'ছয়':6,'সাত':7,'আট':8,'নয়':9,'দশ':10,'পনের':15,'বিশ':20,'পঁচিশ':25,'ত্রিশ':30,'চল্লিশ':40,'পঞ্চাশ':50,'ষাট':60,'সত্তর':70,'আশি':80,'নব্বই':90,'একশ':100,'ek':1,'dui':2,'tin':3,'char':4,'pach':5,'dosh':10,'ponero':15,'bish':20,'trish':30,'chollish':40,'ponchash':50,'shat':60,'shottor':70,'ashi':80,'nobboi':90 };
-    for (const [w, v] of Object.entries(wordNums)) {
-      const mm = s.match(new RegExp(w + '\\s*(হাজার|hajar|লাখ|lakh)?'));
-      if (mm) return v * (mm[1] ? (/লাখ|lakh/.test(mm[1]) ? 100000 : 1000) : 1);
+    const wordNums = { 'এক':1,'দুই':2,'তিন':3,'চার':4,'পাঁচ':5,'ছয়':6,'সাত':7,'আট':8,'নয়':9,'দশ':10,'পনের':15,'বিশ':20,'পঁচিশ':25,'ত্রিশ':30,'চল্লিশ':40,'পঞ্চাশ':50,'ষাট':60,'সত্তর':70,'আশি':80,'নব্বই':90,'একশ':100,'একশত':100,'দুইশ':200,'তিনশ':300,'চারশ':400,'পাঁচশ':500,'ek':1,'dui':2,'tin':3,'char':4,'pach':5,'dosh':10,'ponero':15,'bish':20,'trish':30,'chollish':40,'ponchash':50,'shat':60,'shottor':70,'ashi':80,'nobboi':90 };
+    const words = Object.keys(wordNums).sort((a, b) => b.length - a.length).join('|');
+    const re = new RegExp('(' + words + ')\\s*(হাজার|hajar|লাখ|lakh)?', 'g');
+    let total = 0, found = false, mm;
+    while ((mm = re.exec(s)) !== null) {
+      found = true;
+      total += wordNums[mm[1]] * (mm[2] ? (/লাখ|lakh/.test(mm[2]) ? 100000 : 1000) : 1);
     }
-    return null;
+    return found ? total : null;
   }
   let v = parseFloat(m[1].replace(/,/g, ''));
   const unit = (m[2] || '').toLowerCase();
@@ -332,6 +335,8 @@ function parseCommand(text, state, today = todayDhaka()) {
     const isIncome = /ইনকাম|income|আয়|পেয়েছি|peyechi|pelam|পেলাম|salary|বেতন|earned|earn/.test(low);
     const isTransfer = /transfer|ট্রান্সফার|পাঠালাম.*(bkash|nagad|bank)|pathalam/.test(low);
     const isBudget = /budget|বাজেট/.test(low);
+    const accMatch = low.match(/rocket|রকেট|bkash|বিকাশ|nagad|নগদ|bank|ব্যাংক|cash|ক্যাশ/);
+    const isAccountBalance = accMatch && /(জমা আছে|আছে|balance|ব্যালেন্স|ache)/.test(low) && !/খরচ|khoroch|পাঠালাম|pathalam|transfer/.test(low);
     const isCategory = /category|ক্যাটাগরি/.test(low) && /create|add|বানাও|banao|নতুন|notun/.test(low);
     if (isDelete || isUpdate) {
       const matches = state.transactions.filter(t =>
@@ -352,6 +357,9 @@ function parseCommand(text, state, today = todayDhaka()) {
       actions.push({ ...base, intent: 'create_monthly_goal', title: 'Monthly savings target', category: 'Savings',
         goalName: /emergency|জরুরি/.test(low) ? 'Emergency Fund' : '',
         clarification: amount === null ? 'Amount bujhte parini — amount likhe dao.' : '' });
+    } else if (isAccountBalance) {
+      const names = { rocket: 'Rocket', 'রকেট': 'Rocket', bkash: 'bKash', 'বিকাশ': 'bKash', nagad: 'Nagad', 'নগদ': 'Nagad', bank: 'Bank', 'ব্যাংক': 'Bank', cash: 'Cash', 'ক্যাশ': 'Cash' };
+      actions.push({ ...base, intent: 'set_account_balance', title: 'Account balance', category: names[accMatch[0]] || 'Account', goalName: names[accMatch[0]] || 'Account' });
     } else if (isIncomeTarget) {
       actions.push({ ...base, intent: 'update_income_target', title: 'Monthly income target', field: 'monthlyIncome', category: 'Target' });
     } else if (isDailyBudget) {
@@ -401,7 +409,7 @@ async function executeActions(userId, body) {
   const summary = [];
   for (const a of actions) {
     const amount = a.amount === null || a.amount === undefined ? null : money(a.amount);
-    if (['create_expense','create_income','create_transfer','create_monthly_goal','create_daily_goal','contribute_goal','update_budget','update_income_target'].includes(a.intent) && !(amount > 0))
+    if (['create_expense','create_income','create_transfer','create_monthly_goal','create_daily_goal','contribute_goal','update_budget','update_income_target','set_account_balance'].includes(a.intent) && !(amount > 0))
       throw Object.assign(new Error('Every action needs a positive amount. Nothing was saved.'), { status: 400 });
     if (a.intent === 'create_expense' || a.intent === 'create_income' || a.intent === 'create_transfer') {
       if (a.newCategory && a.category && !state.categories.some(c => c.name.toLowerCase() === a.category.toLowerCase())) {
@@ -441,6 +449,27 @@ async function executeActions(userId, body) {
       const c = await store.insert('contributions', userId, { goalId: goal.id, amount, date: a.date || todayDhaka(), note: a.note || '' });
       undo.created.push({ table: 'contributions', id: c.id });
       summary.push(`goal contribution ${amount} → ${goal.name}`);
+    } else if (a.intent === 'set_account_balance') {
+      const name = a.goalName || a.category || 'Account';
+      const type = /rocket|bkash|nagad/i.test(name) ? 'mobile banking' : name.toLowerCase();
+      const existing = state.accounts.find(x => x.name.toLowerCase() === name.toLowerCase());
+      const txDelta = state.transactions.reduce((sum, t) => {
+        if (!existing) return sum;
+        if (t.type === 'income' && t.accountId === existing.id) return sum + num(t.amount);
+        if (t.type === 'expense' && t.accountId === existing.id) return sum - num(t.amount);
+        if (t.type === 'transfer' && t.accountId === existing.id) return sum - num(t.amount);
+        if (t.type === 'transfer' && t.toAccountId === existing.id) return sum + num(t.amount);
+        return sum;
+      }, 0);
+      if (existing) {
+        const { id, ...rest } = existing;
+        const updated = await store.update('accounts', userId, id, { ...rest, openingBalance: money(amount - txDelta) });
+        Object.assign(existing, updated);
+      } else {
+        const acc = await store.insert('accounts', userId, { name, type, currency: a.currency || 'BDT', openingBalance: amount });
+        undo.created.push({ table: 'accounts', id: acc.id }); state.accounts.push(acc);
+      }
+      summary.push(`${name} balance ${amount}`);
     } else if (a.intent === 'update_income_target') {
       if (!undo.settingsBefore) undo.settingsBefore = { ...state.settings };
       const { id, ...rest } = state.settings;

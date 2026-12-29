@@ -283,7 +283,7 @@ function extractAmount(clause) {
   const s = toEnDigits(clause);
   const m = s.match(/(\d[\d,]*(?:\.\d+)?)\s*(হাজার|hajar|thousand|লাখ|lakh|lac|কোটি|crore|k\b)?/i);
   if (!m) {
-    const wordNums = { 'এক':1,'দুই':2,'তিন':3,'চার':4,'পাঁচ':5,'ছয়':6,'সাত':7,'আট':8,'নয়':9,'দশ':10,'পনের':15,'বিশ':20,'পঞ্চাশ':50,'একশ':100,'ek':1,'dui':2,'tin':3,'char':4,'pach':5,'dosh':10,'ponero':15,'bish':20,'ponchash':50 };
+    const wordNums = { 'এক':1,'দুই':2,'তিন':3,'চার':4,'পাঁচ':5,'ছয়':6,'সাত':7,'আট':8,'নয়':9,'দশ':10,'পনের':15,'বিশ':20,'পঁচিশ':25,'ত্রিশ':30,'চল্লিশ':40,'পঞ্চাশ':50,'ষাট':60,'সত্তর':70,'আশি':80,'নব্বই':90,'একশ':100,'ek':1,'dui':2,'tin':3,'char':4,'pach':5,'dosh':10,'ponero':15,'bish':20,'trish':30,'chollish':40,'ponchash':50,'shat':60,'shottor':70,'ashi':80,'nobboi':90 };
     for (const [w, v] of Object.entries(wordNums)) {
       const mm = s.match(new RegExp(w + '\\s*(হাজার|hajar|লাখ|lakh)?'));
       if (mm) return v * (mm[1] ? (/লাখ|lakh/.test(mm[1]) ? 100000 : 1000) : 1);
@@ -326,7 +326,9 @@ function parseCommand(text, state, today = todayDhaka()) {
     const isDelete = /delete|মুছে|বাদ দাও|remove|muche|bad dao/.test(low);
     const isUpdate = /update|change|বদলে|bodle|edit/.test(low);
     const isSavingsGoal = /(সেভ|save|savings|জমাতে|jomate)/.test(low) && /(চাই|chai|want|target|goal|লক্ষ্য|মাসে|mashe|month)/.test(low);
-    const isGoalContrib = /(সেভ করলাম|save korlam|জমা দিলাম|joma dilam|goal.?e dilam|গোলে দিলাম)/.test(low);
+    const isGoalContrib = /(সেভ করলাম|সেভ করবো|save korlam|save korbo|জমা দিলাম|joma dilam|goal.?e dilam|গোলে দিলাম)/.test(low);
+    const isIncomeTarget = /(ইনকাম|income)/.test(low) && /(টার্গেট|target|লক্ষ্য)/.test(low);
+    const isDailyBudget = /(খরচ করবো|khoroch korbo|daily limit|প্রতিদিন.*খরচ|আজকের বাজেট|ajker budget)/.test(low);
     const isIncome = /ইনকাম|income|আয়|পেয়েছি|peyechi|pelam|পেলাম|salary|বেতন|earned|earn/.test(low);
     const isTransfer = /transfer|ট্রান্সফার|পাঠালাম.*(bkash|nagad|bank)|pathalam/.test(low);
     const isBudget = /budget|বাজেট/.test(low);
@@ -350,6 +352,10 @@ function parseCommand(text, state, today = todayDhaka()) {
       actions.push({ ...base, intent: 'create_monthly_goal', title: 'Monthly savings target', category: 'Savings',
         goalName: /emergency|জরুরি/.test(low) ? 'Emergency Fund' : '',
         clarification: amount === null ? 'Amount bujhte parini — amount likhe dao.' : '' });
+    } else if (isIncomeTarget) {
+      actions.push({ ...base, intent: 'update_income_target', title: 'Monthly income target', field: 'monthlyIncome', category: 'Target' });
+    } else if (isDailyBudget) {
+      actions.push({ ...base, intent: 'create_daily_goal', title: 'Daily spending limit', field: 'dailyLimit', category: 'Budget' });
     } else if (isGoalContrib) {
       actions.push({ ...base, intent: 'contribute_goal', title: 'Savings goal contribution', category: 'Savings',
         goalName: /emergency|জরুরি/.test(low) ? 'Emergency Fund' : '' });
@@ -395,7 +401,7 @@ async function executeActions(userId, body) {
   const summary = [];
   for (const a of actions) {
     const amount = a.amount === null || a.amount === undefined ? null : money(a.amount);
-    if (['create_expense','create_income','create_transfer','create_monthly_goal','contribute_goal','update_budget'].includes(a.intent) && !(amount > 0))
+    if (['create_expense','create_income','create_transfer','create_monthly_goal','create_daily_goal','contribute_goal','update_budget','update_income_target'].includes(a.intent) && !(amount > 0))
       throw Object.assign(new Error('Every action needs a positive amount. Nothing was saved.'), { status: 400 });
     if (a.intent === 'create_expense' || a.intent === 'create_income' || a.intent === 'create_transfer') {
       if (a.newCategory && a.category && !state.categories.some(c => c.name.toLowerCase() === a.category.toLowerCase())) {
@@ -425,7 +431,7 @@ async function executeActions(userId, body) {
         const g = await store.insert('goals', userId, { name: a.goalName, target: amount, targetDate: '', monthlyContribution: 0 });
         undo.created.push({ table: 'goals', id: g.id });
       }
-      summary.push(`savings target ${amount}`);
+      summary.push(a.intent === 'create_daily_goal' ? `daily limit ${amount}` : `savings target ${amount}`);
     } else if (a.intent === 'contribute_goal') {
       let goal = state.goals.find(g => a.goalName && g.name.toLowerCase() === a.goalName.toLowerCase()) || state.goals[0];
       if (!goal) {
@@ -435,6 +441,11 @@ async function executeActions(userId, body) {
       const c = await store.insert('contributions', userId, { goalId: goal.id, amount, date: a.date || todayDhaka(), note: a.note || '' });
       undo.created.push({ table: 'contributions', id: c.id });
       summary.push(`goal contribution ${amount} → ${goal.name}`);
+    } else if (a.intent === 'update_income_target') {
+      if (!undo.settingsBefore) undo.settingsBefore = { ...state.settings };
+      const { id, ...rest } = state.settings;
+      state.settings = await store.update('settings', userId, id, { ...rest, monthlyIncome: amount });
+      summary.push(`monthly income target ${amount}`);
     } else if (a.intent === 'update_budget') {
       if (!undo.settingsBefore) undo.settingsBefore = { ...state.settings };
       const { id, ...rest } = state.settings;

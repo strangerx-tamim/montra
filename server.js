@@ -1,7 +1,8 @@
 'use strict';
 /* MONTRA public web version — Node http + pg (only dependency).
-   Voice runs in the browser (webkitSpeechRecognition, iPhone Safari HTTPS).
-   No external speech API key. Finance data is per-user, email+password auth. */
+   Dashboard-first: no in-app voice. Tamim sends voice notes to Muse in chat;
+   Muse updates this app directly via the agent-token API (see /api/agent/*).
+   Finance data is per-user, email+password auth. */
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
@@ -10,7 +11,7 @@ const { URL } = require('url');
 
 const PORT = process.env.PORT || 3000;
 const DATABASE_URL = process.env.DATABASE_URL || '';
-const TABLES = ['accounts','transactions','categories','goals','contributions','settings','vocab','investments','trades','batches'];
+const TABLES = ['accounts','transactions','categories','goals','contributions','settings','vocab','investments','trades','batches','agent_tokens'];
 const DEFAULT_CATEGORIES = ['Food','Transportation','Shopping','Bills','Rent','Entertainment','Health','Education','Family','Personal','Other'];
 const INCOME_CATEGORIES = ['Salary','Business','Freelancing','Trading Profit','Other Income'];
 
@@ -82,6 +83,12 @@ const store = {
   async remove(table, userId, id) {
     if (pool) { const r = await pool.query(`DELETE FROM montra_${table} WHERE id=$1 AND user_id=$2`, [id, userId]); return r.rowCount > 0; }
     const before = mem[table].length; mem[table] = mem[table].filter(r => !(r.id === id && r.user_id === userId)); return mem[table].length < before;
+  },
+  async agentTokenByHash(hash) {
+    if (pool) { const r = await pool.query("SELECT id,user_id,data FROM montra_agent_tokens WHERE data->>'tokenHash'=$1", [hash]);
+      return r.rows[0] ? { id: r.rows[0].id, userId: r.rows[0].user_id, ...r.rows[0].data } : null; }
+    const row = mem.agent_tokens.find(r => r.data.tokenHash === hash);
+    return row ? { id: row.id, userId: row.user_id, ...structuredClone(row.data) } : null;
   },
   async wipeUser(userId) {
     for (const t of TABLES) {
@@ -220,7 +227,7 @@ function computeDashboard(state, today = todayDhaka()) {
   const lastFood = money(lastTx.filter(t => t.type === 'expense' && t.category === 'Food').reduce((x, t) => x + num(t.amount), 0));
   const food = byCategory['Food'] || 0;
   if (lastFood > 0 && food > lastFood * 1.25) insights.push('Food expenses increased compared with last month.');
-  if (!tx.length) insights.push('No records yet — add your first income or expense by voice or text. Figures here come only from your records.');
+  if (!tx.length) insights.push('No records yet — Muse-ke voice note-e bolo, ba manually add koro. Figures here come only from your records.');
   // analytics: last 6 months
   const monthly = [];
   for (let i = 5; i >= 0; i--) {
@@ -399,11 +406,11 @@ async function executeActions(userId, body) {
         type: a.intent === 'create_expense' ? 'expense' : a.intent === 'create_income' ? 'income' : 'transfer',
         amount, category: a.category || 'Other', subcategory: a.subcategory || '', date: a.date || todayDhaka(),
         note: a.note || sourceText || '', accountId: a.accountId || null, toAccountId: a.toAccountId || null,
-        paymentMethod: a.paymentMethod || '', currency: a.currency || state.settings.currency || 'BDT', source: 'voice'
+        paymentMethod: a.paymentMethod || '', currency: a.currency || state.settings.currency || 'BDT', source: body.source || 'command'
       });
       undo.created.push({ table: 'transactions', id: tx.id });
       summary.push(`${tx.type} ${amount} (${tx.category})`);
-      // learn vocab only after confirmation
+      // learn vocab only after execution
       const phrase = a.learnPhrase || (a.subcategory ? a.subcategory.toLowerCase() : '');
       if (phrase && !state.vocab.some(v => String(v.phrase).toLowerCase() === phrase.toLowerCase())) {
         const v = await store.insert('vocab', userId, { phrase, category: a.category, subcategory: a.subcategory || '' });
@@ -524,6 +531,36 @@ function answerAssistant(userId, question, state, today = todayDhaka()) {
   return { answer, context: next };
 }
 
+/* ---------------- Muse connection (agent token) ----------------
+   The signed-in user generates a personal token in Settings. Only its
+   SHA-256 hash is stored; the raw token is shown once and never logged.
+   Muse sends it as Authorization: Bearer <token> to update the account
+   directly from chat voice notes — no password needed. */
+const hashToken = t => crypto.createHash('sha256').update(String(t)).digest('hex');
+const agentRate = new Map(); // tokenHash -> {windowStart, count}
+function agentRateOk(key) {
+  const now = Date.now(), w = agentRate.get(key);
+  if (!w || now - w.windowStart > 60000) { agentRate.set(key, { windowStart: now, count: 1 }); return true; }
+  return ++w.count <= 60;
+}
+async function agentAuth(req) {
+  const m = String(req.headers.authorization || '').match(/^Bearer\s+(.+)$/i);
+  if (!m) return null;
+  const rec = await store.agentTokenByHash(hashToken(m[1].trim()));
+  if (!rec) return null;
+  // best-effort last-used stamp; never block the request on it
+  const { id, userId, ...data } = rec;
+  store.update('agent_tokens', userId, id, { ...data, lastUsedAt: nowISO() }).catch(() => {});
+  return rec;
+}
+function dashboardTotals(dash) {
+  return { today: dash.today, month: dash.month, todayIncome: dash.todayIncome, todayExpense: dash.todayExpense,
+    todayNet: dash.todayNet, monthIncome: dash.monthIncome, monthExpense: dash.monthExpense,
+    remainingBudget: dash.remainingBudget, dailyLimit: dash.dailyLimit, todayRemaining: dash.todayRemaining,
+    monthSavings: dash.monthSavings, savingsTarget: dash.savingsTarget, savingsProgress: dash.savingsProgress,
+    availableBalance: dash.availableBalance, netWorth: dash.netWorth };
+}
+
 /* ---------------- HTTP routes ---------------- */
 const CRUD = {
   accounts: ['name','type','currency','openingBalance'],
@@ -559,6 +596,47 @@ async function api(req, res, url) {
     const secure = req.headers['x-forwarded-proto'] === 'https' ? '; Secure' : '';
     return sendJson(res, 200, { ok: true, email }, { 'Set-Cookie': `montra_session=${token}; HttpOnly; Path=/; SameSite=Lax; Max-Age=${60*60*24*30}${secure}` });
   }
+  if (p === '/api/agent/update' || p === '/api/agent/state') {
+    const rec = await agentAuth(req);
+    if (!rec) return sendJson(res, 401, { error: 'Invalid or revoked agent token.' });
+    if (!agentRateOk(rec.tokenHash)) return sendJson(res, 429, { error: 'Too many agent requests. Try again in a minute.' });
+    if (p === '/api/agent/state') {
+      if (req.method !== 'GET') return sendJson(res, 405, { error: 'Use GET.' });
+      const state = await loadState(rec.userId);
+      const dash = computeDashboard(state);
+      return sendJson(res, 200, { ok: true, currency: state.settings.currency || 'BDT',
+        dashboard: dashboardTotals(dash),
+        recentTransactions: state.transactions.slice(0, 20).map(t => ({ id: t.id, date: t.date, type: t.type,
+          category: t.category, subcategory: t.subcategory || '', amount: num(t.amount),
+          currency: t.currency || 'BDT', note: t.note || '' })) });
+    }
+    if (req.method !== 'POST') return sendJson(res, 405, { error: 'Use POST.' });
+    const text = String(body.text || '').trim();
+    const idempotencyKey = String(body.idempotencyKey || '').trim();
+    const today = /^\d{4}-\d{2}-\d{2}$/.test(body.today || '') ? body.today : todayDhaka();
+    if (!text) return sendJson(res, 400, { error: 'text is required.' });
+    if (!idempotencyKey) return sendJson(res, 400, { error: 'idempotencyKey is required so a retry never duplicates.' });
+    const state = await loadState(rec.userId);
+    const parsed = parseCommand(text, state, today);
+    if (parsed.kind === 'question')
+      return sendJson(res, 200, { ok: true, kind: 'question', ...answerAssistant(rec.userId, text, state, today) });
+    const actions = parsed.actions;
+    const unclear = actions.filter(a => a.amount === null || a.amount === undefined || a.confidence === 'low');
+    if (!actions.length || unclear.length)
+      return sendJson(res, 422, { ok: false, error: 'Could not parse confidently — nothing was saved. Amount shoho abar bolo.',
+        actions: actions.map(a => ({ intent: a.intent, amount: a.amount, category: a.category, clarification: a.clarification || '' })) });
+    const destructive = actions.some(a => ['delete_transaction','update_transaction'].includes(a.intent));
+    if (destructive && body.confirmDestructive !== true)
+      return sendJson(res, 422, { ok: false, error: 'Delete/update needs confirmDestructive:true with the exact record. Nothing was changed.',
+        actions: actions.map(a => ({ intent: a.intent, targetTxId: a.targetTxId, targetLabel: a.targetLabel })) });
+    try {
+      const r = await executeActions(rec.userId, { idempotencyKey, sourceText: text, actions, source: 'agent' });
+      const fresh = await loadState(rec.userId);
+      return sendJson(res, 200, { ok: true, alreadyApplied: r.alreadyApplied, batchId: r.batchId, summary: r.summary,
+        actions: actions.map(a => ({ intent: a.intent, amount: a.amount, category: a.category, subcategory: a.subcategory || '', date: a.date })),
+        dashboard: dashboardTotals(computeDashboard(fresh, today)) });
+    } catch (e) { return sendJson(res, e.status || 500, { error: e.message }); }
+  }
   const user = await store.sessionUser(parseCookies(req).montra_session);
   if (!user) return sendJson(res, 401, { error: 'Please log in.' });
   if (p === '/api/logout') { await store.deleteSession(parseCookies(req).montra_session);
@@ -566,7 +644,28 @@ async function api(req, res, url) {
   if (p === '/api/me') return sendJson(res, 200, { email: user.email });
   if (p === '/api/state') {
     const state = await loadState(user.id);
-    return sendJson(res, 200, { email: user.email, ...state, dashboard: computeDashboard(state) });
+    const toks = await store.list('agent_tokens', user.id);
+    const agentToken = toks.length ? { connected: true, createdAt: toks[0].createdAt || '', lastUsedAt: toks[0].lastUsedAt || '' } : { connected: false };
+    return sendJson(res, 200, { email: user.email, ...state, agentToken, dashboard: computeDashboard(state) });
+  }
+  if (p === '/api/agent-token') {
+    if (req.method === 'GET') {
+      const toks = await store.list('agent_tokens', user.id);
+      return sendJson(res, 200, toks.length
+        ? { connected: true, createdAt: toks[0].createdAt || '', lastUsedAt: toks[0].lastUsedAt || '' }
+        : { connected: false });
+    }
+    if (req.method === 'POST') { // generate or regenerate: old token stops working immediately
+      for (const t of await store.list('agent_tokens', user.id)) await store.remove('agent_tokens', user.id, t.id);
+      const token = 'montra_agent_' + crypto.randomBytes(32).toString('base64url');
+      await store.insert('agent_tokens', user.id, { tokenHash: hashToken(token), createdAt: nowISO(), lastUsedAt: '' });
+      return sendJson(res, 200, { ok: true, token, note: 'Shown once. Copy it now and give it to Muse through the secure entry — never share it with anyone else.' });
+    }
+    if (req.method === 'DELETE') {
+      for (const t of await store.list('agent_tokens', user.id)) await store.remove('agent_tokens', user.id, t.id);
+      return sendJson(res, 200, { ok: true, connected: false });
+    }
+    return sendJson(res, 405, { error: 'Method not allowed.' });
   }
   if (p === '/api/settings') {
     const cur = await getSettings(user.id); const { id, ...rest } = cur;

@@ -135,6 +135,11 @@ async function main() {
     check('agent plan: save 500 contribution, daily limit 500, income target 40000, no fake income/expense',
       plan.status === 200 && plan.data.summary.includes('monthly income target 40000') && plan.data.dashboard.dailyLimit === 500 &&
       plan.data.dashboard.monthSavings >= 500, JSON.stringify(plan.data));
+    const rocket = await req('/api/agent/update',
+      { text: 'পাঁচ হাজার একশত টাকা জমা আছে আলহামদুলিল্লাহ রকেটে', today: todayStr, idempotencyKey: 'agent-rocket-5100' }, 'POST', auth);
+    check('agent Rocket balance 5100 from Bengali words, net worth includes it',
+      rocket.status === 200 && rocket.data.summary.includes('Rocket balance 5100') &&
+      rocket.data.dashboard.availableBalance >= 5100, JSON.stringify(rocket.data));
     const unclear = await req('/api/agent/update', { text: 'khoroch korchi', today: todayStr, idempotencyKey: 'agent-unclear' }, 'POST', auth);
     check('agent unclear amount 422, nothing guessed', unclear.status === 422 && unclear.data.ok === false, JSON.stringify(unclear.data));
     const agentState = await req('/api/agent/state', null, 'GET', auth);

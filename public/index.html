@@ -28,16 +28,6 @@ button{font:inherit;cursor:pointer}input,select,textarea{font:inherit}
 .row{display:flex;gap:10px;align-items:center}.spread{justify-content:space-between}.wrapflex{flex-wrap:wrap}
 input,select,textarea{width:100%;background:#0a1712;border:1px solid var(--line);color:var(--text);border-radius:14px;padding:13px 14px;margin:6px 0}
 label{font-size:13px;color:var(--muted)}
-.micwrap{text-align:center;padding:8px 0 2px}
-.mic{width:104px;height:104px;border-radius:50%;border:0;background:var(--accent2);color:#04150d;font-size:44px;box-shadow:0 10px 34px rgba(46,229,157,.28)}
-.mic.listening{background:var(--red);color:#fff;animation:pulse 1.1s infinite}
-@keyframes pulse{0%{box-shadow:0 0 0 0 rgba(255,122,122,.45)}100%{box-shadow:0 0 0 26px rgba(255,122,122,0)}}
-.wave{display:flex;gap:4px;justify-content:center;align-items:center;height:44px;margin:10px 0}
-.wave i{width:4px;height:12px;background:#24503c;border-radius:3px}
-.wave.on i{background:var(--accent);animation:wv .7s ease-in-out infinite alternate}
-.wave i:nth-child(2n){animation-delay:.12s}.wave i:nth-child(3n){animation-delay:.24s}.wave i:nth-child(4n){animation-delay:.36s}
-@keyframes wv{from{height:8px}to{height:40px}}
-.transcript{min-height:24px;color:var(--muted);font-size:15px}
 .nav{position:fixed;left:0;right:0;bottom:0;background:rgba(9,20,15,.97);border-top:1px solid var(--line);display:flex;justify-content:space-around;padding:8px 6px calc(8px + env(safe-area-inset-bottom));z-index:40}
 .nav button{background:none;border:0;color:var(--muted);font-size:12px;font-weight:650;padding:6px 10px}
 .nav button.on{color:var(--accent)}.nav .plus{width:56px;height:56px;border-radius:50%;background:var(--accent2);color:#04150d;font-size:30px;margin-top:-26px}

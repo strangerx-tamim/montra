@@ -1,7 +1,7 @@
 'use strict';
 const $ = s => document.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-let S = null, tab = 'home', lang = 'auto', listening = false, recog = null, lastBatchId = null;
+let S = null, tab = 'home', lastBatchId = null, shownAgentToken = '';
 let txFilter = { q: '', type: 'all', category: 'all' };
 let assistantLog = [];
 const fmt = v => (S?.settings?.currency === 'BDT' || !S ? '৳' : S.settings.currency + ' ') + Number(v || 0).toLocaleString('en-IN', { maximumFractionDigits: 2 });
@@ -27,7 +27,7 @@ function renderAuth(mode = 'login', err = '') {
   $('#app').innerHTML = `<div class="auth">
     <div class="logo">MONTRA<span>.</span></div>
     <h1>Know your money.<br>Control your spending.<br>Build your wealth.</h1>
-    <p class="sub">Voice-first personal wealth manager. Bangla, Banglish or English — just speak, review, confirm.</p>
+    <p class="sub">Personal wealth manager — savings-first, dashboard-first. Muse-ke voice note bolo, dashboard-e shob update hoye jabe.</p>
     <div class="card">
       <h3>${mode === 'login' ? 'Log in' : 'Create account'}</h3>
       <label>Email</label><input id="email" type="email" autocomplete="email" placeholder="you@example.com">
@@ -45,66 +45,17 @@ function renderAuth(mode = 'login', err = '') {
   };
 }
 
-/* ---------- voice: direct mic via Web Speech API (iPhone Safari) ---------- */
-const LANGS = { auto: 'bn-BD', bn: 'bn-BD', banglish: 'en-IN', en: 'en-US' };
-function speechSupported() { return !!(window.SpeechRecognition || window.webkitSpeechRecognition); }
-function voiceGuide() {
-  return `<div class="guide"><b style="color:var(--text)">Mic kaj korche na?</b><br>
-    ১) Ei page-ta <b>Safari</b> browser-e kholo (Muse app / onno app-er bhetore mic kaj kore na).<br>
-    ২) Mic permission chaile <b>Allow</b> dao. Settings → Safari → Microphone → Allow.<br>
-    ৩) Home Screen-e add kora app (PWA) theke mic kaj kore na — Safari thekei kholo.<br>
-    ৪) Tao na hole text box-e tap kore keyboard-er mic diye bolo, ba type koro — shob kaj hobe.</div>`;
-}
-function toggleVoice() {
-  if (listening) { recog?.stop(); return; }
-  if (!speechSupported()) { $('#voiceMsg').innerHTML = voiceGuide(); $('#cmd').focus(); return; }
-  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-  recog = new SR();
-  recog.lang = LANGS[lang] || 'bn-BD';
-  recog.interimResults = true; recog.continuous = false; recog.maxAlternatives = 1;
-  let finalText = '';
-  recog.onstart = () => { listening = true; updateMicUI('Shunchi… bolo'); };
-  recog.onresult = e => {
-    let interim = '';
-    for (const r of e.results) { if (r.isFinal) finalText += r[0].transcript; else interim += r[0].transcript; }
-    $('#transcript').textContent = finalText + interim;
-    if (finalText) $('#cmd').value = finalText.trim();
-  };
-  recog.onerror = e => {
-    listening = false; updateMicUI('');
-    if (e.error === 'language-not-supported' && recog.lang === 'bn-BD') {
-      // fallback bn-IN once
-      lang = 'bn'; const r2lang = 'bn-IN';
-      $('#voiceMsg').innerHTML = '<div class="guide">Bangla (bn-BD) support nai, bn-IN diye abar try korchi…</div>';
-      setTimeout(() => { LANGS.bn = r2lang; toggleVoice(); }, 400); return;
-    }
-    $('#voiceMsg').innerHTML = voiceGuide();
-  };
-  recog.onend = () => { listening = false; updateMicUI(finalText ? 'Bujhlam — review korte Send chap dao' : ''); };
-  try { recog.start(); } catch { $('#voiceMsg').innerHTML = voiceGuide(); }
-}
-function updateMicUI(msg) {
-  const m = $('#micBtn'); if (!m) return;
-  m.classList.toggle('listening', listening); m.textContent = listening ? '■' : '🎙';
-  $('#wave')?.classList.toggle('on', listening);
-  if (msg !== undefined) $('#voiceStatus').textContent = msg;
-}
-function speakSummary() {
-  const d = S.dashboard;
-  const text = `Today income ${d.todayIncome} taka, expenses ${d.todayExpense} taka. This month remaining budget ${d.remainingBudget} taka. Daily limit about ${d.dailyLimit} taka. Savings progress ${d.savingsProgress} percent.`;
-  try { const u = new SpeechSynthesisUtterance(text); u.lang = 'en-US'; speechSynthesis.cancel(); speechSynthesis.speak(u); }
-  catch { toast(text); }
-}
+/* ---------- text command (no in-app voice; Muse updates via agent token) ---------- */
 async function sendCommand() {
   const text = $('#cmd').value.trim(); if (!text) return;
-  $('#voiceStatus').textContent = 'Bujhtechi…';
+  $('#cmdStatus').textContent = 'Bujhtechi…';
   try {
     const r = await api('/api/parse', { body: { text, nonce: Date.now().toString(36) } });
     if (r.kind === 'question') { assistantLog.push({ q: text, a: r.answer }); tab = 'more'; render(); return; }
-    if (!r.actions.length) { $('#voiceMsg').innerHTML = '<div class="guide">Bujhte parini. Amount shoho bolo, jemon: “Aj 200 taka khabare khoroch korchi”.</div>'; return; }
+    if (!r.actions.length) { $('#cmdMsg').innerHTML = '<div class="guide">Bujhte parini. Amount shoho likho, jemon: “Aj 200 taka khabare khoroch korchi”.</div>'; return; }
     showReview(r.actions, r.idempotencyKey, text);
   } catch (e) { toast(e.message); }
-  $('#voiceStatus').textContent = '';
+  $('#cmdStatus').textContent = '';
 }
 function showReview(actions, key, sourceText) {
   const sheet = document.createElement('div'); sheet.className = 'sheet'; sheet.id = 'reviewSheet';
@@ -157,28 +108,22 @@ function homeView() {
   return `<div class="greet">Assalamu alaikum${s.name ? ', ' + esc(s.name) : ''}</div>
   <div class="sub">${new Date().toLocaleDateString('en-GB', { weekday: 'long', day: 'numeric', month: 'long' })} · Know your money. Build your wealth.</div>
   ${d.alerts.map(a => `<div class="alert">⚠ ${esc(a.text)}</div>`).join('')}
-  <div class="card">
-    <div class="row spread"><h3 style="margin:0">✦ Talk to MONTRA</h3><button class="chip" onclick="speakSummary()">🔊 Hear summary</button></div>
-    <p class="sub">Bangla, Banglish or English — naturally bolo. Review + confirm na korle kichui record hobe na.</p>
-    <div class="row wrapflex">${[['auto','Auto'],['bn','বাংলা'],['banglish','Banglish'],['en','English']].map(([k, l]) =>
-      `<button class="chip ${lang === k ? 'on' : ''}" onclick="lang='${k}';render()">${l}</button>`).join('')}</div>
-    <div class="wave" id="wave">${'<i></i>'.repeat(21)}</div>
-    <div class="micwrap"><button class="mic" id="micBtn" onclick="toggleVoice()" aria-label="Microphone">🎙</button>
-    <div class="transcript" id="transcript"></div><div class="small" id="voiceStatus">${speechSupported() ? 'Mic chepe bolo' : 'Ei browser-e mic nai — Safari-te kholo, ba niche type koro'}</div></div>
-    <div id="voiceMsg">${speechSupported() ? '' : voiceGuide()}</div>
-    <div class="row"><input id="cmd" placeholder="e.g. আজ ২০০ টাকা খাবারে খরচ করেছি" style="flex:1">
-    <button class="btn" onclick="sendCommand()">Send</button></div>
-    <div class="row wrapflex">
-      <button class="chip" onclick="document.getElementById('cmd').value='আজ ১৫০০ টাকা ইনকাম হয়েছে, ২০০ টাকা খাবারে খরচ করেছি, আর এই মাসে ১৫ হাজার টাকা সেভ করতে চাই।'">Example sentence</button>
-      <button class="chip" onclick="document.getElementById('cmd').value='rickshaw bhara 50 taka'">rickshaw bhara 50 taka</button>
-    </div>
-  </div>
   <div class="grid">
     ${stat("Today's income", fmt(d.todayIncome), 'pos')}${stat("Today's expenses", fmt(d.todayExpense), 'neg')}
     ${stat('Today net', fmt(d.todayNet), d.todayNet >= 0 ? 'pos' : 'neg')}${stat('Daily limit left', fmt(d.todayRemaining))}
     ${stat('Net worth', fmt(d.netWorth))}${stat('Available balance', fmt(d.availableBalance))}
     ${stat('Remaining budget', fmt(d.remainingBudget))}${stat('Daily limit', fmt(d.dailyLimit))}
   </div>
+  <div class="card"><p class="sub" style="margin:0">খরচ বা ইনকাম Muse-কে voice note-এ বলো, Muse analysis করে সরাসরি এখানে update করে দেবে, তুমি শুধু app খুলে check করলেই হবে।</p></div>
+  <div class="card"><h3>✦ Text-e likhe add koro</h3>
+    <p class="sub">Bangla, Banglish or English — likhe Send chap dao, review kore confirm korlei save hobe.</p>
+    <div id="cmdMsg"></div>
+    <div class="row"><input id="cmd" placeholder="e.g. আজ ২০০ টাকা খাবারে খরচ করেছি" style="flex:1">
+    <button class="btn" onclick="sendCommand()">Send</button></div>
+    <div class="small" id="cmdStatus"></div>
+    <div class="row wrapflex">
+      <button class="chip" onclick="document.getElementById('cmd').value='rickshaw bhara 50 taka'">rickshaw bhara 50 taka</button>
+    </div></div>
   <div class="card"><h3>Savings — ${fmt(d.monthSavings)} / ${fmt(d.savingsTarget)} (${d.savingsProgress}%)</h3>
     <div class="bar"><i style="width:${d.savingsProgress}%"></i></div>
     <p class="sub">Monthly income ${fmt(d.monthIncome)} · expenses ${fmt(d.monthExpense)} · budget ${fmt(d.spendingBudget)} · ${d.remainingDays} days left</p>
@@ -187,7 +132,7 @@ function homeView() {
     ${d.categoryBreakdown.length ? d.categoryBreakdown.map(c => `<div class="row spread"><span>${esc(c.category)}</span><b>${fmt(c.amount)}</b></div>
       <div class="bar"><i style="width:${d.monthExpense ? Math.round(c.amount / d.monthExpense * 100) : 0}%"></i></div>`).join('') : '<p class="sub">No expenses yet this month.</p>'}</div>
   <div class="card"><h3>Recent transactions</h3>
-    ${S.transactions.length ? S.transactions.slice(0, 8).map(txRow).join('') : '<p class="sub">Nothing yet — mic chepe prothom khoroch-ta bolo.</p>'}</div>`;
+    ${S.transactions.length ? S.transactions.slice(0, 8).map(txRow).join('') : '<p class="sub">Nothing yet — Muse-ke voice note-e prothom khoroch/income-ta bolo.</p>'}</div>`;
 }
 function activityView() {
   let list = S.transactions.filter(t =>
@@ -259,7 +204,16 @@ function moreView() {
     <p><a href="/api/export.csv" style="color:var(--accent)">⬇ CSV export</a></p></div>
   <div class="card"><h3>Financial memory (vocab)</h3>
     ${S.vocab.length ? S.vocab.map(v => `<div class="tx"><span>“${esc(v.phrase)}” = ${esc(v.category)}${v.subcategory ? ' › ' + esc(v.subcategory) : ''}</span>
-      <button class="chip" onclick="delRecord('vocab',${v.id})">Delete</button></div>`).join('') : '<p class="sub">Confirmed voice entries theke shikhbe, jemon rickshaw bhara = Transportation › Rickshaw.</p>'}</div>
+      <button class="chip" onclick="delRecord('vocab',${v.id})">Delete</button></div>`).join('') : '<p class="sub">Muse-er update theke shikhbe, jemon rickshaw bhara = Transportation › Rickshaw.</p>'}</div>
+  <div class="card"><h3>🤝 Muse connection</h3>
+    <p class="sub">Token baniye Muse-ke dile, tumi chat-e voice note bollei Muse সরাসরি ei account-e update kore debe — password lagbe na. Token ekbar-i dekhabe; copy kore Muse-ke secure entry diye dao, onno karo sathe share koro na.</p>
+    <p class="small">${S.agentToken?.connected ? '✅ Connected' + (S.agentToken.lastUsedAt ? ' · last update ' + esc(S.agentToken.lastUsedAt.slice(0, 16).replace('T', ' ')) : ' · ekhono use hoy ni') : 'Ekhono connected na.'}</p>
+    ${shownAgentToken ? `<label>Tomar agent token (ekbar-i dekhacche)</label>
+      <input id="agentTokenBox" readonly value="${esc(shownAgentToken)}" onclick="this.select()">
+      <div class="row"><button class="btn small" onclick="copyAgentToken()">Copy token</button></div>` : ''}
+    <div class="row"><button class="btn small" onclick="generateAgentToken()">${S.agentToken?.connected ? 'Regenerate token' : 'Generate token'}</button>
+    ${S.agentToken?.connected ? '<button class="btn ghost small" style="color:var(--red)" onclick="revokeAgentToken()">Revoke</button>' : ''}</div>
+    <p class="small">Regenerate ba revoke korle ager token sathe sathe bondho hoye jabe.</p></div>
   <div class="card"><h3>Settings</h3>
     <label>Name</label><input id="setName" value="${esc(s.name || '')}">
     <label>Currency</label><select id="setCur">${['BDT','USD','EUR','GBP','INR'].map(c => `<option ${s.currency === c ? 'selected' : ''}>${c}</option>`).join('')}</select>
@@ -400,6 +354,21 @@ async function saveSettings() {
     monthlyIncome: Number($('#setIncome').value || 0), savingsTarget: Number($('#setSave').value || 0),
     spendingBudget: Number($('#setBudget').value || 0), dailyLimit: Number($('#setDaily').value || 0), onboarded: true } });
   await load(); toast('Settings saved.');
+}
+async function generateAgentToken() {
+  if (S.agentToken?.connected && !confirm('Notun token banale ager token bondho hoye jabe. Sure?')) return;
+  const r = await api('/api/agent-token', { body: {} });
+  shownAgentToken = r.token; await load(); tab = 'more'; render();
+  toast('Token toiri — ekhon-i copy koro, ar dekhabe na.');
+}
+async function copyAgentToken() {
+  try { await navigator.clipboard.writeText(shownAgentToken); toast('Token copied.'); }
+  catch { $('#agentTokenBox')?.select(); toast('Token select kora ache — copy kore nao.'); }
+}
+async function revokeAgentToken() {
+  if (!confirm('Muse connection bondho kore debe? Token ar kaj korbe na.')) return;
+  await api('/api/agent-token', { method: 'DELETE' }); shownAgentToken = ''; await load(); tab = 'more'; render();
+  toast('Muse connection revoked.');
 }
 async function logout() { await api('/api/logout', { body: {} }); S = null; renderAuth(); }
 async function deleteAll() {

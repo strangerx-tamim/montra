@@ -6,9 +6,9 @@ function check(name, cond, extra = '') {
   if (cond) { pass++; console.log('PASS', name); }
   else { fail++; console.log('FAIL', name, extra); }
 }
-async function req(path, body, method) {
+async function req(path, body, method, headers) {
   const r = await fetch(BASE + path, { method: method || (body ? 'POST' : 'GET'),
-    headers: { 'Content-Type': 'application/json', Cookie: cookie },
+    headers: headers || { 'Content-Type': 'application/json', Cookie: cookie },
     body: body ? JSON.stringify(body) : undefined });
   const set = r.headers.get('set-cookie'); if (set) cookie = set.split(';')[0];
   const data = await r.json().catch(() => ({}));
@@ -73,7 +73,7 @@ async function main() {
       state.dashboard.monthIncome === before.monthIncome && state.dashboard.monthExpense === before.monthExpense);
     check('transfer moved balances', state.dashboard.accountBalances[acc1.data.record.id] === 9500 && state.dashboard.accountBalances[acc2.data.record.id] === 1500,
       JSON.stringify(state.dashboard.accountBalances));
-    // delete via voice intent + undo batch
+    // delete via text intent + undo batch
     const dp = await req('/api/parse', { text: 'rickshaw 50 taka delete koro', nonce: 'test3' });
     check('delete intent finds exact record', dp.data.actions[0]?.intent === 'delete_transaction' && !!dp.data.actions[0]?.targetTxId, JSON.stringify(dp.data.actions));
     const dexec = await req('/api/execute', { idempotencyKey: dp.data.idempotencyKey, sourceText: 'delete rickshaw', actions: dp.data.actions });
@@ -95,9 +95,56 @@ async function main() {
     const csv = await csvRes.text();
     check('CSV export', csv.includes('date,type,category') && csv.includes('Food'));
     const home = await (await fetch(BASE + '/')).text();
-    check('frontend served with Talk to MONTRA code', home.includes('MONTRA') && home.includes('/app.js'));
+    check('frontend served', home.includes('MONTRA') && home.includes('/app.js'));
     const appJs = await (await fetch(BASE + '/app.js')).text();
-    check('webkitSpeechRecognition in frontend', appJs.includes('webkitSpeechRecognition') && appJs.includes('interimResults'));
+    const voiceStrings = ['SpeechRecognition','webkitSpeechRecognition','micBtn','toggleVoice','voiceGuide',
+      'speakSummary','Talk to MONTRA','Voice-first','transcript','Hear summary','speechSynthesis','interimResults'];
+    check('no in-app voice UI strings in frontend', voiceStrings.every(v => !appJs.includes(v) && !home.includes(v)),
+      voiceStrings.filter(v => appJs.includes(v) || home.includes(v)).join(','));
+    check('Bangla Muse voice-note card present', appJs.includes('খরচ বা ইনকাম Muse-কে voice note-এ বলো'));
+    check('dashboard-first home (stats before note card)',
+      appJs.indexOf("Today's income") < appJs.indexOf('খরচ বা ইনকাম Muse-কে'));
+    // ---- Muse agent connection ----
+    const noTok = await req('/api/agent/update', { text: 'income 5 taka', idempotencyKey: 'x1' }, 'POST',
+      { 'Content-Type': 'application/json' });
+    check('agent update without token 401', noTok.status === 401, JSON.stringify(noTok));
+    const gen = await req('/api/agent-token', {});
+    const agentToken = gen.data.token || '';
+    check('agent token generated (shown once)', gen.status === 200 && agentToken.startsWith('montra_agent_'), JSON.stringify(gen.data).slice(0, 80));
+    const tokStatus = await req('/api/agent-token');
+    check('token status connected, raw token not returned again',
+      tokStatus.data.connected === true && !JSON.stringify(tokStatus.data).includes(agentToken));
+    const auth = { 'Content-Type': 'application/json', Authorization: 'Bearer ' + agentToken };
+    const wrong = await req('/api/agent/update', { text: 'income 5 taka', idempotencyKey: 'x2' }, 'POST',
+      { 'Content-Type': 'application/json', Authorization: 'Bearer montra_agent_wrong' });
+    check('agent update wrong token 401', wrong.status === 401, JSON.stringify(wrong));
+    const todayStr = state.dashboard.today;
+    const incomeBefore = state.dashboard.todayIncome;
+    const upd = await req('/api/agent/update',
+      { text: 'আলহামদুলিল্লাহ আজকে এখন পর্যন্ত ইনকাম এক হাজার টাকা', today: todayStr, idempotencyKey: 'agent-test-1000' }, 'POST', auth);
+    check('agent update executes income 1000 directly',
+      upd.status === 200 && upd.data.ok === true && upd.data.alreadyApplied === false &&
+      upd.data.dashboard.todayIncome === incomeBefore + 1000, JSON.stringify(upd.data));
+    const updAgain = await req('/api/agent/update',
+      { text: 'আলহামদুলিল্লাহ আজকে এখন পর্যন্ত ইনকাম এক হাজার টাকা', today: todayStr, idempotencyKey: 'agent-test-1000' }, 'POST', auth);
+    check('agent idempotent repeat, no duplicate',
+      updAgain.data.alreadyApplied === true && updAgain.data.dashboard.todayIncome === incomeBefore + 1000,
+      JSON.stringify(updAgain.data));
+    const unclear = await req('/api/agent/update', { text: 'khoroch korchi', today: todayStr, idempotencyKey: 'agent-unclear' }, 'POST', auth);
+    check('agent unclear amount 422, nothing guessed', unclear.status === 422 && unclear.data.ok === false, JSON.stringify(unclear.data));
+    const agentState = await req('/api/agent/state', null, 'GET', auth);
+    check('agent state totals + recent transactions',
+      agentState.status === 200 && agentState.data.dashboard.todayIncome === incomeBefore + 1000 &&
+      agentState.data.recentTransactions.some(t => t.type === 'income' && t.amount === 1000),
+      JSON.stringify(agentState.data).slice(0, 200));
+    const revoke = await req('/api/agent-token', null, 'DELETE');
+    check('agent token revoked', revoke.data.ok === true && revoke.data.connected === false);
+    const afterRevoke = await req('/api/agent/update', { text: 'income 5 taka', idempotencyKey: 'x3' }, 'POST', auth);
+    check('revoked token blocked 401', afterRevoke.status === 401, JSON.stringify(afterRevoke));
+    const gen2 = await req('/api/agent-token', {});
+    const auth2 = { 'Content-Type': 'application/json', Authorization: 'Bearer ' + gen2.data.token };
+    const state2 = await req('/api/agent/state', null, 'GET', auth2);
+    check('regenerated token works', gen2.data.token !== agentToken && state2.status === 200);
   } finally {
     srv.kill();
     console.log(`\n${pass} passed, ${fail} failed`);

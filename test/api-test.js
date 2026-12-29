@@ -130,6 +130,11 @@ async function main() {
     check('agent idempotent repeat, no duplicate',
       updAgain.data.alreadyApplied === true && updAgain.data.dashboard.todayIncome === incomeBefore + 1000,
       JSON.stringify(updAgain.data));
+    const plan = await req('/api/agent/update',
+      { text: 'আজকে ৫০০ টাকা সেভ করবো, ৫০০ টাকা খরচ করবো, এই মাসের ইনকাম টার্গেট চল্লিশ হাজার টাকা', today: todayStr, idempotencyKey: 'agent-plan-500' }, 'POST', auth);
+    check('agent plan: save 500 contribution, daily limit 500, income target 40000, no fake income/expense',
+      plan.status === 200 && plan.data.summary.includes('monthly income target 40000') && plan.data.dashboard.dailyLimit === 500 &&
+      plan.data.dashboard.monthSavings >= 500, JSON.stringify(plan.data));
     const unclear = await req('/api/agent/update', { text: 'khoroch korchi', today: todayStr, idempotencyKey: 'agent-unclear' }, 'POST', auth);
     check('agent unclear amount 422, nothing guessed', unclear.status === 422 && unclear.data.ok === false, JSON.stringify(unclear.data));
     const agentState = await req('/api/agent/state', null, 'GET', auth);
